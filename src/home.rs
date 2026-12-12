@@ -345,6 +345,7 @@ mod tests {
     fn waits_for_sync_then_reports_busy() {
         let tmp = tempfile::tempdir().unwrap();
         let home = Home::open(tmp.path().to_path_buf()).unwrap();
+        let expected_statuses = home.store().unwrap().statuses().len();
         let lock = home.lock_exclusive().unwrap();
         assert!(matches!(home.store(), Err(store::Error::Busy(_))));
 
@@ -355,7 +356,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!waiting.is_finished());
         drop(lock);
-        assert_eq!(waiting.join().unwrap().unwrap(), 4);
+        assert_eq!(waiting.join().unwrap().unwrap(), expected_statuses);
     }
 
     #[test]
