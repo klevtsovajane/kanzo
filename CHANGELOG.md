@@ -1,3 +1,7 @@
+## 0.4.3+fansly.1
+
+The board uses Todo, Уточнение, Doing, Paused, Done and Canceled. Existing Review cards move to Уточнение and Backlog cards move to Paused. MCP directs executors to ask the manager about unclear requirements or a larger scope before implementation.
+
 ## 0.4.3
 
 ### New features
