@@ -15,7 +15,8 @@ if (!HTMLFormElement.prototype.requestSubmit) {
 }
 
 const $ = (sel, root = document) => root.querySelector(sel);
-const STATUS_COLORS = ["#8a8a83", "#3b82f6", "#e8a317", "#2f9e44", "#ae3ec9", "#e8590c"];
+const STATUS_COLORS = ["#8a8a83", "#e8a317", "#3b82f6", "#ae3ec9", "#2f9e44", "#e8590c"];
+const STATUS_LABELS = { todo: "Todo", clarification: "Уточнение", doing: "Doing", paused: "Paused", done: "Done", canceled: "Canceled" };
 
 const state = {
   project: "all",
@@ -238,6 +239,10 @@ function projectsOf(board) {
   return (board === state.on ? state.board?.projects : state.other?.projects) || [];
 }
 
+function statusLabel(status) {
+  return STATUS_LABELS[status] ?? tr(status);
+}
+
 function statusStep(status) {
   const { statuses } = state.board;
   const i = statuses.indexOf(status);
@@ -255,7 +260,9 @@ function statusIcon(status) {
   const color = statusColor(status);
   const dash = step < 0 ? ' stroke-dasharray="2.36 2.36"' : "";
   let inside = "";
-  if (f >= 1) {
+  if (status === "canceled") {
+    inside = '<path d="m5 5 4 4m0-4-4 4" fill="none" stroke="currentColor" stroke-width="1.5"/>';
+  } else if (f >= 1) {
     inside = `<circle cx="7" cy="7" r="6" fill="${color}"/>` +
       '<path d="m4.4 7.2 1.8 1.8 3.4-3.6" fill="none" stroke="var(--bg)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>';
   } else if (f > 0) {
@@ -738,10 +745,10 @@ function renderColumns() {
   if (state.layout !== layout) {
     state.layout = layout;
     columns.replaceChildren(...statuses.map((status) => {
-      const collapsible = status === "backlog" || status === "done";
+      const collapsible = status === "canceled" || status === "done";
       const col = el("section", { class: "column", "data-status": status },
         el("h2", {},
-          statusIcon(status), tr(status),
+          statusIcon(status), statusLabel(status),
           el("span", { class: "count" }),
           collapsible ? el("button", { class: "collapse", onclick: (e) => { e.stopPropagation(); setCollapsed(status, !isCollapsed(status)); } }) : null),
         el("div", { class: "cards" }),
@@ -751,7 +758,7 @@ function renderColumns() {
       return col;
     }));
     showCollapsed();
-    $("#bulk-status").replaceChildren(el("option", { value: "", hidden: true }, "Move to…"), ...statuses.map((s) => el("option", { value: s }, s)));
+    $("#bulk-status").replaceChildren(el("option", { value: "", hidden: true }, "Move to…"), ...statuses.map((s) => el("option", { value: s }, statusLabel(s))));
   }
 
   // During a drag the DOM is being moved by hand; refresh once it ends.
@@ -819,7 +826,7 @@ function renderList(tasks, all, more) {
   }
   const names = group === "tags" ? [...groups.keys()].sort((a, b) => !a - !b || a.localeCompare(b)) : [...groups.keys()];
   $("#list").replaceChildren(...names.flatMap((g) => !groups.get(g).length ? [] : [
-    group ? el("h2", { style: group === "status" ? "text-transform:capitalize" : null }, g || (group === "priority" ? tr("No priority") : "No tag"), el("span", { class: "count" }, String(groups.get(g).length))) : null,
+    group ? el("h2", { style: group === "status" ? "text-transform:capitalize" : null }, group === "status" ? statusLabel(g) : g || (group === "priority" ? tr("No priority") : "No tag"), el("span", { class: "count" }, String(groups.get(g).length))) : null,
     ...groups.get(g).map((t) => card(t, all, true)),
   ]).filter(Boolean), ...(more ? [more] : []));
 }
@@ -1062,11 +1069,8 @@ function showCollapsed() {
     const { status } = col.dataset;
     const collapsed = isCollapsed(status);
     col.classList.toggle("collapsed", collapsed);
-    // The arrows point the way the column folds: to the right edge, or for backlog,
-    // to the left one.
-    const left = status === "backlog";
-    button.replaceChildren(icon(collapsed !== left ? "expand" : "collapse"));
-    button.title = collapsed ? tr("Show {0}", tr(status)) : tr("Collapse {0}", tr(status));
+    button.replaceChildren(icon(collapsed ? "expand" : "collapse"));
+    button.title = collapsed ? tr("Show {0}", statusLabel(status)) : tr("Collapse {0}", statusLabel(status));
     button.setAttribute("aria-label", button.title);
   }
   columns.style.gridTemplateColumns = cols.map((c) => (c.classList.contains("collapsed") ? "48px" : "minmax(260px, 1fr)")).join(" ");
@@ -1427,8 +1431,8 @@ async function refreshTask() {
   showDesc();
   const status = $("#p-status");
   const statuses = state.board ? state.board.statuses : [task.status];
-  status.replaceChildren(...statuses.map((s) => el("option", { value: s }, s)));
-  if (!statuses.includes(task.status)) status.append(el("option", { value: task.status }, task.status));
+  status.replaceChildren(...statuses.map((s) => el("option", { value: s }, statusLabel(s))));
+  if (!statuses.includes(task.status)) status.append(el("option", { value: task.status }, statusLabel(task.status)));
   status.value = task.status;
   $("#p-human").checked = task.human;
   $("#p-priority").value = priorityLabel(task);
@@ -2284,7 +2288,6 @@ $("#settings").addEventListener("click", toggleSettingsMenu);
 
 function openSettings(section = "board") {
   closeMenu();
-  $("#settings-backlog").checked = state.board?.statuses.includes("backlog") ?? false;
   // A board on an older version sends no events_kept.
   $("#settings-events-kept").value = state.board?.events_kept ?? 1000;
   $("#settings-notify-row").hidden = !canNotify();
@@ -2336,7 +2339,6 @@ async function saveSetting(box, fields) {
     loadBoard();
   } catch (err) { box.checked = !box.checked; toast(err.message); }
 }
-$("#settings-backlog").addEventListener("change", (e) => saveSetting(e.target, { backlog: e.target.checked }));
 $("#settings-events-kept").addEventListener("change", async (e) => {
   try {
     await api("PATCH", "/settings", { events_kept: Number(e.target.value) });

@@ -758,14 +758,12 @@ async fn create_task(State(home): Shared, Json(t): Json<NewTask>) -> Response {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Settings {
-    Backlog { backlog: bool },
     Property { property: String, visible: bool },
     EventsKept { events_kept: i64 },
 }
 
 async fn update_settings(State(home): Shared, Json(r): Json<Settings>) -> Response {
     with_store(home, move |_, s| match r {
-        Settings::Backlog { backlog } => s.set_backlog(backlog),
         Settings::Property { property, visible } => s.set_property(&property, visible),
         Settings::EventsKept { events_kept } => s.set_events_kept(events_kept),
     })

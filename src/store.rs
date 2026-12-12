@@ -17,7 +17,7 @@ use serde::Serialize;
 /// Adding a table or a column with a default leaves older versions working, so a board
 /// synced from a newer Kanzo still opens in an older one. Raise it to the new version
 /// only for a migration that older code can't live with, like a renamed column.
-const COMPATIBLE_FROM: usize = 4;
+const COMPATIBLE_FROM: usize = MIGRATIONS.len();
 
 const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
@@ -131,6 +131,10 @@ const MIGRATIONS: &[&str] = &[
          INSERT INTO events (kind, task_id, project_id, project, status_to)
          VALUES ('task.updated', new.id, new.project_id, (SELECT slug FROM projects WHERE id = new.project_id), new.status);
      END;",
+    "UPDATE tasks SET status = 'clarification' WHERE status = 'review';
+     UPDATE tasks SET status = 'paused' WHERE status = 'backlog';
+     DELETE FROM meta WHERE key = 'backlog';
+     UPDATE meta SET value = value + 1 WHERE key = 'changes';",
 ];
 
 const PROJECT_COLORS: &[&str] = &["gray", "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"];
@@ -315,11 +319,11 @@ pub struct NewComment<'a> {
     pub body: &'a str,
 }
 
-const STATUSES: [&str; 4] = ["todo", "doing", "review", "done"];
-
-pub const DONE: &str = STATUSES[3];
-
-pub const BACKLOG: &str = "backlog";
+const TODO: &str = "todo";
+const DOING: &str = "doing";
+pub const DONE: &str = "done";
+pub const CANCELED: &str = "canceled";
+const STATUSES: [&str; 6] = [TODO, "clarification", DOING, "paused", DONE, CANCELED];
 
 /// What a task shows besides its id, title and status; each can be turned off in Settings.
 const PROPERTIES: [&str; 10] =
@@ -347,32 +351,12 @@ impl Store {
         // when a board loses power.
         conn.pragma_update_and_check(None, "journal_mode", "TRUNCATE", |_| Ok(()))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        // Before the first migration there is no meta table, and so no backlog.
-        let backlog = conn
-            .query_row("SELECT value FROM meta WHERE key = 'backlog'", [], |r| r.get::<_, String>(0))
-            .is_ok_and(|v| v == "1");
-        let statuses = backlog.then_some(BACKLOG).into_iter().chain(STATUSES).map(String::from).collect();
+        let statuses = STATUSES.into_iter().map(String::from).collect();
         Ok(Self { conn, statuses, _lock: lock })
     }
 
     pub fn statuses(&self) -> &[String] {
         &self.statuses
-    }
-
-    pub fn set_backlog(&self, on: bool) -> Result<()> {
-        self.write(|c| {
-            let left: i64 = c.query_row("SELECT count(*) FROM tasks WHERE status = ?1", [BACKLOG], |r| r.get(0))?;
-            if !on && left > 0 {
-                return Err(Error::Invalid(format!("move the {left} {} out of backlog first", tasks(left))));
-            }
-            c.execute(
-                "INSERT INTO meta (key, value) VALUES ('backlog', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [if on { "1" } else { "0" }],
-            )?;
-            // Other open boards redraw their columns.
-            c.execute("UPDATE meta SET value = value + 1 WHERE key = 'changes'", [])?;
-            Ok(())
-        })
     }
 
     /// The properties turned off in Settings: off the board, and out of what agents get.
@@ -596,7 +580,7 @@ impl Store {
     const PROJECT_SELECT: &str = "SELECT p.id, p.slug, p.name,
             (SELECT group_concat(repo, ',' ORDER BY r.rowid) FROM project_repos r WHERE r.project_id = p.id),
             p.color, p.created_at,
-            (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.status <> ?1),
+            (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.status NOT IN (?1, 'canceled')),
             (SELECT count(*) FROM tasks t WHERE t.project_id = p.id),
             (SELECT group_concat('https://' || coalesce(host, 'github.com') || '/' || repo, ',' ORDER BY r.rowid)
              FROM project_repos r WHERE r.project_id = p.id)
@@ -822,7 +806,7 @@ impl Store {
     fn add_waiting(&self, tasks: &mut [Task]) -> Result<()> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT w.task_id, w.waits_on_id FROM task_waits w JOIN tasks b ON b.id = w.waits_on_id
-             WHERE b.status <> 'done' ORDER BY w.waits_on_id",
+             WHERE b.status NOT IN ('done', 'canceled') ORDER BY w.waits_on_id",
         )?;
         let mut rows = stmt.query([])?;
         let mut waiting: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -935,7 +919,7 @@ impl Store {
             .query_row([id], Self::task_row)
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("no task #{id}")))?;
-        task.waiting_on = self.task_links(id, false)?.into_iter().filter(|t| t.status != DONE).map(|t| t.id).collect();
+        task.waiting_on = self.task_links(id, false)?.into_iter().filter(|t| !matches!(t.status.as_str(), DONE | CANCELED)).map(|t| t.id).collect();
         Ok(task)
     }
 
@@ -976,7 +960,7 @@ impl Store {
     // Uses description, status, tags, human, priority, waits_on.
     pub fn create_task_in(&self, project_id: i64, title: &str, patch: TaskPatch) -> Result<Task> {
         let title = clean_title(title)?;
-        let status = patch.status.as_deref().unwrap_or(STATUSES[0]);
+        let status = patch.status.as_deref().unwrap_or(TODO);
         self.check_status(status)?;
         let description = patch.description.as_deref().unwrap_or("").trim();
         let tags = clean_tags(patch.tags.as_deref().unwrap_or("")).join(",");
@@ -1253,7 +1237,7 @@ impl Store {
              WHERE t.status = ?1 AND t.human = 0 AND (?2 IS NULL OR t.project_id = ?2){}",
             filter.sql
         );
-        let mut values: Vec<Value> = vec![STATUSES[0].to_string().into(), project_id.into()];
+        let mut values: Vec<Value> = vec![TODO.to_string().into(), project_id.into()];
         values.extend(filter.values.into_iter().map(Value::from));
         Ok((sql, values))
     }
@@ -1271,7 +1255,7 @@ impl Store {
         let hidden = self.hidden_properties()?;
         let (todo, values) = self.agents_todo(project_id, query, &hidden)?;
         let first = if hidden.iter().any(|p| p == "priority") { "" } else { BY_PRIORITY };
-        let to = STATUSES[1];
+        let to = DOING;
         let id = self.write(|c| {
             let sql = format!("SELECT t.id {todo} AND NOT {WAITING} ORDER BY {first}t.position LIMIT 1");
             let id: Option<i64> = c.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0)).optional()?;
@@ -1467,7 +1451,7 @@ const COMMENT_COUNT: &str = "(SELECT count(*) FROM comments WHERE task_id = t.id
 const IMAGE_COUNT: &str = "(SELECT count(*) FROM images WHERE task_id = t.id)";
 /// Computed, never stored: reopening a task blocks what waits on it again, with nothing to keep in step.
 const WAITING: &str = "EXISTS (SELECT 1 FROM task_waits w JOIN tasks b ON b.id = w.waits_on_id
-    WHERE w.task_id = t.id AND b.status <> 'done')";
+    WHERE w.task_id = t.id AND b.status NOT IN ('done', 'canceled'))";
 const QUALIFIERS: [&str; 16] = [
     "tag",
     "status",
@@ -1994,7 +1978,7 @@ mod tests {
         let blocked = blocked.unwrap();
         let blocker = s.create_task(p.id, "blocker", "").unwrap();
         let other = s.create_task(p.id, "other", "").unwrap();
-        s.move_task(blocker.id, "review", None).unwrap();
+        s.move_task(blocker.id, "clarification", None).unwrap();
         s.update_task(blocked.id, waits(&format!("#{}, api#{}", blocker.id, other.id))).unwrap();
         assert_eq!(s.get_task(blocked.id).unwrap().waiting_on, [blocker.id, other.id]);
 
@@ -2004,7 +1988,7 @@ mod tests {
         assert_eq!(s.next_task(None).unwrap().map(|t| t.id), Some(other.id));
         s.move_task(other.id, "done", None).unwrap();
         assert_eq!(s.get_task(blocked.id).unwrap().waiting_on, [blocker.id]);
-        assert_eq!(s.next_task(None).unwrap().map(|t| t.id), None, "review isn't done");
+        assert_eq!(s.next_task(None).unwrap().map(|t| t.id), None, "clarification isn't done");
 
         s.move_task(blocker.id, "done", None).unwrap();
         assert!(s.get_task(blocked.id).unwrap().waiting_on.is_empty());
@@ -2043,7 +2027,7 @@ mod tests {
 
     fn handoff() -> TaskPatch {
         TaskPatch {
-            status: Some("review".into()),
+            status: Some("clarification".into()),
             escalated: Some(true),
             tags: Some("handoff".into()),
             ..Default::default()
@@ -2063,7 +2047,7 @@ mod tests {
         let start = s.last_event().unwrap();
 
         let after = s.update_task_with_comment(t.id, handoff(), note("  Completed: a\nRemaining: b \n")).unwrap();
-        assert_eq!((after.status.as_str(), after.escalated, after.comments), ("review", true, 1));
+        assert_eq!((after.status.as_str(), after.escalated, after.comments), ("clarification", true, 1));
         assert!(!after.human, "the human flag is left as it was");
         assert_eq!(after.tags, ["handoff"]);
         assert!(s.changes().unwrap() > before);
@@ -2073,7 +2057,7 @@ mod tests {
         // A new connection, as after a restart, finds all of it.
         let again = Store::open(&dir.path().join("kanzo.db"), None).unwrap();
         let task = again.get_task(t.id).unwrap();
-        assert_eq!((task.status.as_str(), task.escalated), ("review", true));
+        assert_eq!((task.status.as_str(), task.escalated), ("clarification", true));
         let comments = again.list_comments(t.id).unwrap();
         assert_eq!(comments.len(), 1);
         assert_eq!((comments[0].author.as_str(), comments[0].body.as_str()), ("codex", "Completed: a\nRemaining: b"));
@@ -2155,7 +2139,7 @@ mod tests {
         // The connection is still usable, and the same edit without a comment goes through.
         let patch = TaskPatch { waits_on: Some(other.to_string()), ..handoff() };
         let after = s.update_task(t, patch).unwrap();
-        assert_eq!((after.status.as_str(), after.escalated, after.waiting_on), ("review", true, vec![other]));
+        assert_eq!((after.status.as_str(), after.escalated, after.waiting_on), ("clarification", true, vec![other]));
     }
 
     #[test]
@@ -2167,12 +2151,12 @@ mod tests {
 
         s.update_task_with_comment(t, handoff(), note("Next step: decide")).unwrap();
         assert!(escalated());
-        // Edits that leave it in review keep it, and so does a new place in the same column.
+        // Edits that leave it in clarification keep it, and so does a new place in the same column.
         let rename =
-            TaskPatch { title: Some("Ship it now".into()), status: Some("review".into()), ..Default::default() };
+            TaskPatch { title: Some("Ship it now".into()), status: Some("clarification".into()), ..Default::default() };
         s.update_task(t, rename).unwrap();
-        s.move_task(t, "review", None).unwrap();
-        s.update_tasks(&[t], Some("review"), "looked", "").unwrap();
+        s.move_task(t, "clarification", None).unwrap();
+        s.update_tasks(&[t], Some("clarification"), "looked", "").unwrap();
         assert!(escalated());
 
         // Dragged back to todo on the board, it is an agent's task again.
@@ -2194,7 +2178,7 @@ mod tests {
         s.update_task(t, to("doing")).unwrap();
         assert!(!escalated(), "update_task");
         escalate();
-        s.move_tasks(&[t], "review", None).unwrap();
+        s.move_tasks(&[t], "clarification", None).unwrap();
         assert!(!escalated(), "a group dragged on the board");
         escalate();
         s.update_tasks(&[t], Some("todo"), "", "").unwrap();
@@ -2205,7 +2189,7 @@ mod tests {
 
         // Escalated again by the same edit that moves it, or cleared where it is.
         escalate();
-        s.update_task(t, TaskPatch { escalated: Some(true), ..to("review") }).unwrap();
+        s.update_task(t, TaskPatch { escalated: Some(true), ..to("clarification") }).unwrap();
         assert!(escalated());
         s.update_task(t, TaskPatch { escalated: Some(false), ..Default::default() }).unwrap();
         assert!(!escalated());
@@ -2225,7 +2209,7 @@ mod tests {
         assert_eq!(s.changes().unwrap(), changes, "already escalated: nothing to write");
         s.update_task(t, TaskPatch { escalated: Some(false), ..Default::default() }).unwrap();
         escalate(TaskPatch { title: Some("renamed".into()), ..Default::default() });
-        escalate(TaskPatch { status: Some("review".into()), ..Default::default() });
+        escalate(TaskPatch { status: Some("clarification".into()), ..Default::default() });
         s.move_task(t, "todo", None).unwrap();
 
         let kinds: Vec<String> = kinds(&s, start).into_iter().map(|e| e.0).collect();
@@ -2555,7 +2539,7 @@ mod tests {
         let api = s.create_project("api", "", None).unwrap();
         let plain = s.create_task(api.id, "Plain", "").unwrap().id;
         let handed = s.create_task(api.id, "Handed over", "").unwrap().id;
-        let escalate = TaskPatch { status: Some("review".into()), escalated: Some(true), ..Default::default() };
+        let escalate = TaskPatch { status: Some("clarification".into()), escalated: Some(true), ..Default::default() };
         s.update_task(handed, escalate).unwrap();
         let ids = |q: &str| s.search(q, None).unwrap().iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!((ids("is:escalated"), ids("-is:escalated")), (vec![handed], vec![plain]));
@@ -2735,15 +2719,15 @@ mod tests {
         let t = s
             .update_task(
                 t.id,
-                TaskPatch { status: Some("review".into()), title: Some("Fix login bug".into()), ..Default::default() },
+                TaskPatch { status: Some("clarification".into()), title: Some("Fix login bug".into()), ..Default::default() },
             )
             .unwrap();
-        assert_eq!((t.title.as_str(), t.status.as_str()), ("Fix login bug", "review"));
+        assert_eq!((t.title.as_str(), t.status.as_str()), ("Fix login bug", "clarification"));
         assert!(s.update_task(t.id, TaskPatch { status: Some("nope".into()), ..Default::default() }).is_err());
         assert!(s.update_task(t.id, TaskPatch { title: Some("  ".into()), ..Default::default() }).is_err());
         let web = s.create_project("web", "", None).unwrap();
         let moved = s.update_task(t.id, TaskPatch { project_id: Some(web.id), ..Default::default() }).unwrap();
-        assert_eq!((moved.key(), moved.status.as_str()), (format!("web#{}", t.id), "review"));
+        assert_eq!((moved.key(), moved.status.as_str()), (format!("web#{}", t.id), "clarification"));
         let t = s.update_task(t.id, TaskPatch { project_id: Some(p.id), ..Default::default() }).unwrap();
 
         s.add_comment(t.id, "claude-code", "Done, see PR", &[]).unwrap();
@@ -2933,27 +2917,42 @@ mod tests {
     }
 
     #[test]
-    fn backlog_is_a_column_agents_skip() {
-        let (dir, s) = store();
+    fn only_todo_is_assigned_and_canceled_is_terminal() {
+        let (_dir, s) = store();
         assert_eq!(s.statuses(), STATUSES);
-        s.set_backlog(true).unwrap();
-        let s = Store::open(&dir.path().join("kanzo.db"), None).unwrap();
-        assert_eq!(s.statuses(), ["backlog", "todo", "doing", "review", "done"]);
-        let api = s.create_project("api", "", None).unwrap();
-        let status = |s: &str| TaskPatch { status: Some(s.into()), ..Default::default() };
-        let backlog = s.create_task_in(api.id, "later", status("backlog")).unwrap();
-        assert_eq!(backlog.status, "backlog");
-        assert!(s.create_task_in(api.id, "x", status("nope")).is_err());
-        assert_eq!(s.create_task(api.id, "now", "").unwrap().status, "todo");
+        let project = s.create_project("api", "", None).unwrap();
+        let create = |title, status: &str| {
+            s.create_task_in(project.id, title, TaskPatch { status: Some(status.into()), ..Default::default() })
+                .unwrap()
+        };
+        let paused = create("Paused", "paused");
+        let clarification = create("Needs clarification", "clarification");
+        let canceled = create("Canceled dependency", CANCELED);
+        let todo = create("Ready", TODO);
+        s.update_task(todo.id, TaskPatch { waits_on: Some(canceled.key()), ..Default::default() }).unwrap();
 
-        let t = s.next_task(None).unwrap().unwrap();
-        assert_eq!((t.title.as_str(), t.status.as_str()), ("now", "doing"));
+        assert_eq!(s.find_project("api").unwrap().open, 3);
+        assert!(s.get_task(todo.id).unwrap().waiting_on.is_empty());
+        assert_eq!(s.next_task(None).unwrap().unwrap().id, todo.id);
         assert!(s.next_task(None).unwrap().is_none());
-        assert_eq!(s.get_task(backlog.id).unwrap().status, "backlog");
+        assert_eq!(s.get_task(paused.id).unwrap().status, "paused");
+        assert_eq!(s.get_task(clarification.id).unwrap().status, "clarification");
+    }
 
-        assert!(s.set_backlog(false).is_err());
-        s.delete_task(backlog.id).unwrap();
-        s.set_backlog(false).unwrap();
+    #[test]
+    fn migrates_old_review_and_backlog_tasks() {
+        let (_dir, s) = store();
+        let project = s.create_project("api", "", None).unwrap();
+        let review = s.create_task(project.id, "Old review", "Keep the description").unwrap();
+        let backlog = s.create_task(project.id, "Old backlog", "").unwrap();
+        s.conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?1", [review.id]).unwrap();
+        s.conn.execute("UPDATE tasks SET status = 'backlog' WHERE id = ?1", [backlog.id]).unwrap();
+        s.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'schema_version'", [(MIGRATIONS.len() - 1) as i64]).unwrap();
+
+        s.migrate().unwrap();
+        let task = s.get_task(review.id).unwrap();
+        assert_eq!((task.status.as_str(), task.description.as_str()), ("clarification", "Keep the description"));
+        assert_eq!(s.get_task(backlog.id).unwrap().status, "paused");
     }
 
     #[test]

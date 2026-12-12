@@ -37,9 +37,11 @@ macro_rules! instructions {
             $whose,
             " machine, for all their projects. Tasks look like api#12. ",
             $project,
-            " Keep it current unasked: doing when you start a task, comments on what you did, review when you \
-             finish or get stuck, url for a PR you opened. Move to review with update_task's comment saying how \
-             to resume this session, and escalated if you need the user. Leave done and human tasks to the user. \
+            " Statuses: todo, clarification, doing, paused, done, canceled. When you take a todo, first inspect the \
+             requirements. If you have questions or find a larger scope than expected, move it to clarification \
+             before implementation and leave the manager a comment with the questions, findings, or decision needed. \
+             Set escalated=true when a manager response is needed. Use doing when the requirements are clear, \
+             paused for planned stops, and done when finished. Leave canceled and human tasks to the user. \
              Link files as [name](file:///path)."
         )
     };
@@ -226,7 +228,7 @@ struct CreateProjectArgs {
 struct ListTasksArgs {
     /// Slug, or "all".
     project: Option<String>,
-    /// One column, or "all". Done is left out by default.
+    /// One column, or "all". Done and canceled are left out by default.
     status: Option<String>,
     /// Words, or tag: status: project: title: description: url: comment: id: comments: images: created: updated:
     /// priority: is:human is:waiting has: no:, like tag:bug -status:done. Includes done.
@@ -267,7 +269,7 @@ struct UpdateTaskArgs {
     title: Option<String>,
     /// Markdown.
     description: Option<String>,
-    /// Column, like review.
+    /// One of todo, clarification, doing, paused, done, canceled.
     status: Option<String>,
     /// Slug to move it to.
     project: Option<String>,
@@ -458,6 +460,9 @@ impl Kanzo {
                     (None, Some(_)) => Some(DONE_LISTED),
                 };
                 let (mut tasks, hidden) = store.list_tasks_keeping_done(project.as_ref().map(|p| p.id), only, keep)?;
+                if status.is_none() && filter.is_none() {
+                    tasks.retain(|task| task.status != store::CANCELED);
+                }
                 if let Some(filter) = &filter {
                     let found: HashSet<i64> = store.search_for_agent(filter)?.into_iter().map(|t| t.id).collect();
                     tasks.retain(|t| found.contains(&t.id));
@@ -948,7 +953,7 @@ mod tests {
             assert_eq!(call("get_task", json!({ "id": "api#1" })).await, "Error: no task api#1 (#1 is web#1)");
 
             // An unknown project refuses the whole update, and says which projects there are.
-            let args = json!({ "id": "web#1", "project": "nope", "status": "review", "title": "Renamed" });
+            let args = json!({ "id": "web#1", "project": "nope", "status": "clarification", "title": "Renamed" });
             assert_eq!(call("update_task", args).await, r#"Error: no project "nope" (projects: api, web)"#);
             let kept = home.store().unwrap().get_task(task.id).unwrap();
             assert_eq!((kept.key(), kept.status.as_str(), kept.title.as_str()), ("web#1".into(), "doing", "Ship it"));
@@ -1007,23 +1012,23 @@ mod tests {
         block_on(async {
             let (dir, home, task) = board();
             let mut agent = Agent::start(home.clone(), dir.path());
-            let args = json!({ "id": task.key(), "status": "review", "escalated": true, "comment": HANDOFF });
+            let args = json!({ "id": task.key(), "status": "clarification", "escalated": true, "comment": HANDOFF });
             let reply = agent.send(call_message("update_task", args, stateless(Some("claude-code")))).await.unwrap();
             assert_eq!(reply["result"]["isError"], false, "{reply}");
-            assert_eq!(text(&reply), "Updated api#1, todo -> review: Ship it\nComment added as claude-code.");
+            assert_eq!(text(&reply), "Updated api#1, todo -> clarification: Ship it\nComment added as claude-code.");
 
             // What a restarted board reads back, and an agent that asks.
             let store = home.store().unwrap();
             let saved = store.get_task(task.id).unwrap();
             assert_eq!(
                 (saved.status.as_str(), saved.escalated, saved.human, saved.comments),
-                ("review", true, false, 1)
+                ("clarification", true, false, 1)
             );
             let comments = store.list_comments(task.id).unwrap();
             assert_eq!((comments[0].author.as_str(), comments[0].body.as_str()), ("claude-code", HANDOFF));
             let get = call_message("get_task", json!({ "id": task.key() }), stateless(None));
             let shown = agent.send(get).await.unwrap();
-            assert!(text(&shown).contains("status: review, escalated to the user"), "{shown}");
+            assert!(text(&shown).contains("status: clarification, escalated to the user"), "{shown}");
             assert!(text(&shown).contains("Next step: run cargo test"), "{shown}");
 
             // The user drags it back to todo for more work: the escalation ends, and an agent takes it.
@@ -1046,9 +1051,9 @@ mod tests {
             assert_eq!(text(&reply), "Updated api#1, todo -> doing: Ship it");
 
             // A null comment is no comment.
-            let args = json!({ "id": task.key(), "status": "review", "comment": null });
+            let args = json!({ "id": task.key(), "status": "clarification", "comment": null });
             let reply = agent.send(call_message("update_task", args, stateless(None))).await.unwrap();
-            assert_eq!(text(&reply), "Updated api#1, doing -> review: Ship it");
+            assert_eq!(text(&reply), "Updated api#1, doing -> clarification: Ship it");
             assert!(authors(&home, &task).is_empty());
         });
     }
@@ -1062,7 +1067,7 @@ mod tests {
             // 8193 characters but 16386 bytes.
             let wide = "é".repeat(8193);
             for comment in ["", "  \n ", wide.as_str()] {
-                let args = json!({ "id": task.key(), "status": "review", "escalated": true, "comment": comment });
+                let args = json!({ "id": task.key(), "status": "clarification", "escalated": true, "comment": comment });
                 let reply = agent.send(call_message("update_task", args, stateless(None))).await.unwrap();
                 assert_eq!(reply["result"]["isError"], true, "{reply}");
                 assert!(text(&reply).starts_with("comment is "), "{reply}");
@@ -1098,12 +1103,12 @@ mod tests {
         block_on(async {
             let (_dir, home, task) = board();
             let port = shared(home.clone()).await;
-            let args = json!({ "id": task.key(), "status": "review", "comment": HANDOFF });
+            let args = json!({ "id": task.key(), "status": "clarification", "comment": HANDOFF });
             let reply = post(port, "update_task", call_message("update_task", args, stateless(None))).await;
 
             assert!(reply.contains("Comment added as agent."), "{reply}");
             assert_eq!(authors(&home, &task), ["agent"]);
-            assert_eq!(home.store().unwrap().get_task(task.id).unwrap().status, "review");
+            assert_eq!(home.store().unwrap().get_task(task.id).unwrap().status, "clarification");
         });
     }
 
@@ -1116,12 +1121,12 @@ mod tests {
             std::fs::write(guest_dir.path().join(share::FILE), format!("join 127.0.0.1:{port}\n")).unwrap();
             let mut agent = Agent::start(Home::open(guest_dir.path().to_path_buf()).unwrap(), guest_dir.path());
 
-            let args = json!({ "id": task.key(), "status": "review", "escalated": true, "comment": HANDOFF });
+            let args = json!({ "id": task.key(), "status": "clarification", "escalated": true, "comment": HANDOFF });
             let reply = agent.send(call_message("update_task", args, stateless(Some("claude-code")))).await.unwrap();
             assert_eq!(reply["result"]["isError"], false, "{reply}");
             assert_eq!(authors(&host, &task), ["claude-code"]);
             let saved = host.store().unwrap().get_task(task.id).unwrap();
-            assert_eq!((saved.status.as_str(), saved.escalated), ("review", true));
+            assert_eq!((saved.status.as_str(), saved.escalated), ("clarification", true));
         });
     }
 
@@ -1138,9 +1143,9 @@ mod tests {
             }
             let mut agent = Agent::start(home.clone(), dir.path());
 
-            let args = json!({ "id": task.key(), "status": "review", "escalated": true, "comment": HANDOFF });
+            let args = json!({ "id": task.key(), "status": "clarification", "escalated": true, "comment": HANDOFF });
             let reply = agent.send(call_message("update_task", args, stateless(None))).await.unwrap();
-            assert_eq!(text(&reply), "Updated api#2, todo -> review: Then this\nComment added as agent.");
+            assert_eq!(text(&reply), "Updated api#2, todo -> clarification: Then this\nComment added as agent.");
             let get = call_message("get_task", json!({ "id": task.key() }), stateless(None));
             let shown = agent.send(get).await.unwrap();
             let shown = text(&shown);
